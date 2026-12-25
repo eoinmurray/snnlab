@@ -76,7 +76,10 @@ def test_recurrent_forward_matches_pre_extraction_cpu_reference():
     with torch.random.fork_rng():
         torch.manual_seed(103)
         graph, parameter = circuit(lang.CUBA_LIF)
-        model = GraphExecutor(plan_graph(graph), trainable_parameters=(parameter,))
+        # The retained snapshot includes the original automatic precision policy.
+        model = GraphExecutor(
+            plan_graph(graph), trainable_parameters=(parameter,), precision="auto"
+        )
         inputs = torch.ones(41, 2, 2, requires_grad=True)
         result = model({"events": inputs})
         assert result.model is model
