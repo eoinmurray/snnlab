@@ -1057,8 +1057,9 @@ Split activity observations apply only to splits enabled for fixed-weight evalua
 With `TrainingMetrics(train="none", validation="epoch")`, validation rates/activity
 are recorded at the requested initial evaluation and completed epochs, without a
 training-set evaluation. Online training metrics can likewise coexist with
-validation-only activity. At least one evaluated split is required; use explicit
-`ObservationProbe` inputs when neither split is evaluated.
+validation-only activity. Population-rate and output-activity selections require
+at least one evaluated split. Parameter/gradient norms and explicit
+`ObservationProbe` inputs can be used when neither split is evaluated.
 
 Import `EpochObservations` and `ObservationProbe` from `snnlab.sim`. Select exact graph IDs; all selections default to empty tuples and `probes` to an independent empty mapping. Unknown IDs, duplicate IDs, non-spiking population selections and non-trainable gradient selections are rejected.
 
@@ -1100,12 +1101,66 @@ result = train(
 | `output_activity` | Spiking population IDs for per-cell spike totals, silence and shares. A non-spiking MeanVoltage integrator is not a spike-output population. |
 | `gradient_norms` | Trainable parameter IDs for epoch-average gradient norms before/after clipping. |
 | `probes` | Named `ObservationProbe` draws, measured independently from training and ordinary validation. |
+| `validation_observers` | Named `ObservationReducer` specifications, reduced independently for each ordinary validation draw. Requires enabled validation evaluation. |
+| `per_draw_validation` | `False` by default. Retain per-draw classification counts, accuracies, cross-entropies and total losses from the same validation predictions. |
+| `global_gradient_norm` | `False` by default. Measure epoch mean, maximum and count of global gradient L2 norms before clipping. |
 
-`ObservationProbe(input_bindings=(), seed=0, split="reference", protocol={})` accepts the standard input binding types, a nonnegative integer evaluation seed, and split `"reference"` or `"validation"`. Probes measure activity only; they have no targets, loss or accuracy and never participate in optimization. Dataset snapshot labels are ignored for activity-only probes. Each resolved draw and its protocol are retained under its own name; multiple validation draws remain separate rather than being silently pooled. Poisson/dataset encoders retain their binding-specific seeds; the probe seed controls the fallback resolution/evaluation stream. Dense/event/ordinary Poisson draws are resolved once and reused for fixed-weight evaluation. Dataset probes regenerate their same deterministic draw in bounded batches; training draws use a separate fresh stream.
+`validation_observers`, `per_draw_validation`, `global_gradient_norm` and probe-local `observers` were added in version 0.36.0. All are opt-in. Ordinary validation reducers and per-draw records require a validation split and `TrainingMetrics(validation="epoch")`; they do not enable extra evaluations when validation is disabled. Gradient norms are independent of split evaluation.
 
-Observations run at initialization and completed epoch boundaries. Evaluation uses fresh dynamic state, fixed current weights and `batch_size`, with compact per-batch spike counts rather than additional dense spike histories. Declared graph outputs and loss regularizers may still require histories. The feature does not claim constant-memory training or redesign input encoding. Python, NumPy, PyTorch CPU and available accelerator RNG states are restored around evaluations, including on errors; extra probes do not change training randomness or optimizer updates.
+`ObservationProbe(input_bindings=(), seed=0, split="reference", protocol={}, observers={})` accepts the standard input binding types, a nonnegative integer evaluation seed, split `"reference"` or `"validation"`, and named custom reducers. Probes have no targets, loss or built-in accuracy and never participate in optimization. Dataset snapshot labels are ignored for unlabelled probes. Each resolved draw and its protocol are retained under its own name; multiple validation draws remain separate rather than being silently pooled. Poisson/dataset encoders retain their binding-specific seeds; the probe seed controls the fallback resolution/evaluation stream. Dense/event/ordinary Poisson draws are resolved once and reused for fixed-weight evaluation. Dataset probes regenerate their same deterministic draw in bounded batches; training draws use a separate fresh stream.
 
-Audited checkpoints use checkpoint schema version 3, which requires this feature's reader; ordinary checkpoints continue to use version 2. Audited checkpoints retain completed history and partial-epoch gradient totals. Resume requires the same observation configuration, validation identity, draw identities, evaluation seed and batch size. A checkpoint without observation history cannot retroactively start an audit: missing measurements are not reconstructed. Ordinary checkpoints without observations retain their existing resume behavior. See [Epoch observations](/api/sim#epoch-observations) for result fields and aggregation.
+Observations run at initialization and completed epoch boundaries. Evaluation preserves the configured presentation/reset policy and fixed current weights. Its physical batch size is `Batching.microbatch_size` when configured, otherwise `batch_size`. Built-in activity uses compact spike counts; custom reducers retain only explicitly requested signals in addition to histories needed by graph outputs and loss regularizers. Python, NumPy, PyTorch CPU and available accelerator RNG states are restored around evaluations, including on errors; extra probes do not change training randomness or optimizer updates.
+
+Audited checkpoints retain completed history and partial-epoch gradient totals within the existing checkpoint format (version 5 when reporting state is present). Original observation selections retain their `snnlab.epoch-observations/v1` contract. Using any new option selects contract v2 and records observer identities, versions, JSON configurations, requested fields and measurement flags. Resume requires the same observation configuration, validation identity, draw identities, evaluation seed and batch size. Callback code is never pickled; supply factories again and bump their version when semantics change. A checkpoint without observation history cannot retroactively start an audit. See [Epoch observations](/api/sim#epoch-observations) for result fields and aggregation.
+
+##### Custom reducers
+
+Import `ObservationReducer`, `ObservationBatch` and the optional typing protocol `ObservationAccumulator` from `snnlab.sim`. `ObservationReducer(factory, identity, version="1", config={}, signals=(), predictions=(), targets=())` declares exact fields. Signals use graph signal IDs such as `E.spikes`; predictions use graph output IDs such as `scores`; targets use bound target names. Unknown or duplicate names fail validation. Unlabelled probes cannot request targets.
+
+The observer mapping key names its retained result and appears in errors. `identity` is a stable implementation identifier; `version` is a nonempty string, and `config` is a JSON mapping describing its settings. Each omitted mapping gets its own empty default. `ObservationReducer.contract()` validates these descriptor fields and returns their JSON resume contract, including requested fields; it omits the factory itself. Graph signal/output names and bound validation targets are checked by `train` before evaluation. Changing an identity, version, configuration or field request is incompatible with a checkpoint using the old contract.
+
+The framework calls `factory(config)` with immutable configuration once per probe or validation draw. The returned accumulator implements `add(batch)` and `finish()`. It owns aggregation; there is no implicit mean over batches. Use `batch.sample_count` or exact sum/count pairs to weight a short final batch correctly. `finish()` returns a mapping of compact named JSON values. Tensors, NumPy values, non-string mapping keys and nonfinite numbers are rejected. Return `None` and a reason/status for undefined values, keeping them distinct from measured zeros.
+
+```python
+from snnlab import sim
+
+class ReferenceCount:
+    def __init__(self, config):
+        self.total = self.examples = 0
+
+    def add(self, batch):
+        self.total += float(batch.signals["E.spikes"].sum())
+        self.examples += batch.sample_count
+
+    def finish(self):
+        return {"spikes_per_example": self.total / self.examples}
+
+reference_reducer = sim.ObservationReducer(
+    ReferenceCount,
+    identity="experiment.reference_count",
+    signals=("E.spikes",),
+)
+# Attach with ObservationProbe(..., observers={"count": reference_reducer}).
+```
+
+`ObservationBatch` exposes the following fields:
+
+| Field | Contract |
+| --- | --- |
+| `signals`, `predictions`, `targets` | Immutable mappings containing only requested detached tensor copies on their execution device, isolated from simulator storage and other observers. Predictions retain their graph output shape; targets retain the bound sample shape. |
+| `signal_axes` | Population spikes have `("time", "batch", "neuron")`; other signals expose their graph shape axes, with integer feature dimensions. |
+| `dt_ms`, `duration_ms` | Timestep and realised full presentation duration in milliseconds. Duration is executed timesteps × timestep. |
+| `epoch`, `updates` | Absolute epoch and cumulative completed effective optimiser updates at the fixed weights. |
+| `split`, `probe_name` | Validation or the probe's declared split, and probe name (`None` for ordinary validation). |
+| `draw_index`, `draw_seed` | Zero-based draw index and encoding draw seed. Non-dataset inputs have one draw with seed `None`; the surrounding probe entry retains its evaluation seed and input protocol. |
+| `sample_count`, `sample_indices`, `sample_ids` | Actual batch size, original dataset indices when available (otherwise local presentation indices), and supplied sample identities or `None`. |
+| `metadata` | Immutable copied provider metadata, including encoder details and `encoder.selected_rates_hz` when categorical rates were used. Sample-stable batches preserve aligned rate choices and per-example `sample_metadata`; absent provider metadata is an empty mapping. |
+
+Tensor contents follow a no-mutation convention: PyTorch does not enforce read-only tensor storage. Snapshots are callback-scoped; deliberate retention in user code keeps their memory alive. The framework retains only finished summaries. Requested spike histories add memory proportional to timesteps × physical batch size × selected neurons, plus copies for each requesting observer. CPU conversion or scalar extraction in callbacks can synchronise accelerators.
+
+Factory, `add` and `finish` calls each isolate the supported process-global RNG states, so a reducer cannot consume randomness intended for later evaluation batches or training. Local/user-owned generators and external side effects remain caller-owned; use local generators for observer-specific random sequences. Exceptions preserve their cause and identify observer, epoch and probe/draw. Reducers execute outside CUDA capture; training forward/loss/backward capture remains independent.
+
+The runnable [training observations example](https://github.com/eoinmurray/snnlab/blob/main/examples/training-observations/example.py) combines reference spike timing, accuracy grouped by actual input rate, three validation draws and global norms. Run `uv run python examples/training-observations/example.py` for local output.
 
 #### Training controls
 
@@ -1458,6 +1513,8 @@ reference = row["observations"]["probes"]["reference"]
 | `probes` | Separately named reference/validation draws, each recording `split`, `draw_id`, input protocol and evaluation seed. |
 | `parameters.l2_norm` | Flattened stored parameter L2 norms at that fixed epoch state; `state` distinguishes initialization from a completed epoch. The `units` mapping records graph units; norms retain stored scaling. Non-finite requested norms raise an error. |
 | `gradients.pre_clip_l2_norm`, `post_clip_l2_norm` | Arithmetic means of per-update flattened gradient L2 norms over that epoch, before and after the declared clipping step. They are not gradients recomputed on evaluation data. |
+| `validation.observer_draws`, `probes[name].observer_draws` | Draw records with `draw_index`, `seed`, `sample_count` and named `observers`. Each observer retains `sample_count`, `batch_count` and its final `values`. |
+| `gradients.global_pre_clip_l2_norm` | Optional global norm `mean`, `max`, measured `updates` and `status`, counted once per effective update after microbatch accumulation. |
 
 Each activity entry includes `duration_s` (per presentation), `sample_count`, `population_sizes`, `window="full_presentation"`, input protocol, split, evaluation seed and aggregation. Population rates divide total emitted spikes by samples × population size × physical presentation duration; the smaller final batch receives its actual sample weight. Mask inputs do not implicitly redefine this measurement window.
 
@@ -1465,7 +1522,11 @@ Each activity entry includes `duration_s` (per presentation), `sample_count`, `p
 
 Gradient entries include the number of epoch `updates`, per-parameter `missing_updates` and `aggregation="mean_over_epoch_updates_with_gradient"`. Missing gradients are excluded from the mean. A parameter with no observed gradient returns `None`; initial measurements have `status="no_updates"`. Without clipping, before/after norms agree.
 
-Epoch rows include absolute `update` and `phase="initial"` at epoch 0 or `"completed_epoch"` afterward. Completed history and partial-epoch gradient totals are stored in authenticated checkpoint observation metadata (schema version 3 for audited checkpoints). Resume returns the complete retained history without duplicate boundary rows, and adds a row only when another epoch completes. It rejects changed audit configuration or attempts to reconstruct history from an unaudited checkpoint. Ordinary histories remain invocation-local when observations are disabled.
+With `global_gradient_norm=True`, the global norm covers participating optimiser gradients together, across parameter groups, in their stored scaling. It is not a mean of parameter norms or a calibrated physical quantity across differently scaled parameters. Clipping reuses PyTorch's returned pre-clip norm; without clipping, measurement leaves gradients untouched. Sum/maximum remain on device until epoch or checkpoint boundaries. Epoch zero has `mean=None`, `max=None`, `updates=0`, `status="no_updates"`. Existing per-parameter norm and nonfinite-gradient handling are unchanged.
+
+With `per_draw_validation=True`, each epoch row also has `validation_draws`, and `EpochReport.validation.draws` exposes the same data at completed epochs. Each record contains `draw_index`, `seed`, `sample_count`, objective mappings `correct`, `accuracies`, `cross_entropies`, and `loss`. Cross-entropy is unpenalised and unweighted by objective coefficients; loss includes objective weights and regularisation. Count-weighted draw accuracy and cross-entropy reconstruct the existing pooled values within numerical tolerance. Both use the same predictions; aggregate accumulation order and checkpoint-selection scores are unchanged. Non-dataset validation has one draw with seed `None`. Initial validation records appear only when requested by `TrainingMetrics.initial`, at epoch zero in history; `on_epoch_end` keeps its existing completed-epoch callback timing. `TrainingHistory` preserves these records and validates their counts and pooled measurements.
+
+Epoch rows include absolute `update` and `phase="initial"` at epoch 0 or `"completed_epoch"` afterward. Completed history and partial-epoch gradient totals, including optional global sum/maximum/count, are stored in authenticated checkpoint observation metadata. Checkpoints occur after effective optimiser updates, not inside microbatch accumulation or evaluation reducer execution. Resume returns the complete retained history without duplicate boundary rows and adds a row when another epoch completes. It rejects changed audit configuration or attempts to reconstruct history from an unaudited checkpoint. Ordinary histories retain their existing reporting policy when observations are disabled.
 
 These compact observations do not change final-update outputs, diagnostics or the configured checkpoint-selection policy. Pinglab's field aliases, plotting, audit thresholds and bank serialization remain outside snnlab.
 

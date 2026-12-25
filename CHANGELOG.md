@@ -6,6 +6,14 @@ separate compatibility contracts.
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-25
+
+### Added
+
+1. Opt-in training observation reducers for requested fixed-probe signals and validation predictions, targets and aligned sample/encoder metadata. Reducers receive isolated detached tensor snapshots and produce compact JSON summaries per probe or draw, with isolated callback RNG use and versioned resume configuration.
+2. Per-draw validation counts, accuracies, unpenalised cross-entropies and total losses from the existing evaluation forwards, alongside unchanged aggregate metrics and checkpoint selection. Sample-stable dataset batches now retain aligned selected rates and per-example encoder metadata.
+3. Global gradient L2 norm mean, maximum and update count before clipping, measured after microbatch accumulation with device-resident totals and resumable partial epoch state. Existing observation configurations retain their v1 contracts; new options use observation contract v2 within the existing checkpoint format.
+
 ## [0.35.0] - 2026-12-25
 
 ### Changed

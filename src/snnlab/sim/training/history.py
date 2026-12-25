@@ -84,6 +84,60 @@ def _validate_selection_metric_identities(policy):
         identities.add((metric.kind, metric.objective))
 
 
+def _validate_draw_record(draw, index, label):
+    if (
+        not isinstance(draw, Mapping)
+        or type(draw.get("draw_index")) is not int
+        or draw["draw_index"] != index
+    ):
+        raise ValueError(f"{label}: draw indices must be contiguous")
+    if draw.get("seed") is not None:
+        _count(draw["seed"], f"{label}.draw.seed")
+    count = draw.get("sample_count")
+    _count(count, f"{label}.draw.sample_count")
+    if not count:
+        raise ValueError(f"{label}: a draw must contain examples")
+    TrainingHistory._validate_measurement(draw, f"{label}.draw[{index}]")
+    correct = draw.get("correct")
+    if (
+        not isinstance(correct, Mapping)
+        or set(correct) != set(draw.get("accuracies", {}))
+        or set(correct) != set(draw.get("cross_entropies", {}))
+    ):
+        raise ValueError(f"{label}: draw classification objective keys differ")
+    for objective, hits in correct.items():
+        _count(hits, f"{label}.draw.correct")
+        for group in ("accuracies", "cross_entropies"):
+            TrainingHistory._metric(draw[group][objective], group, label)
+        if hits > count or not math.isclose(
+            hits / count, draw["accuracies"][objective], rel_tol=1e-6, abs_tol=1e-8
+        ):
+            raise ValueError(f"{label}: draw accuracy disagrees with counts")
+
+
+def _validate_draw_records(values, label):
+    draws = values["draws"]
+    if not isinstance(draws, (list, tuple)) or not draws:
+        raise ValueError(f"{label}: draws must be a nonempty sequence")
+    for index, draw in enumerate(draws):
+        _validate_draw_record(draw, index, label)
+    if "encoding_draws" in values and [d.get("seed") for d in draws] != list(
+        values["encoding_draws"]
+    ):
+        raise ValueError(f"{label}: draw seeds differ from encoding draws")
+    total = sum(d["sample_count"] for d in draws)
+    if "examples" in values and values["examples"] != total:
+        raise ValueError(f"{label}: draw examples disagree with aggregate")
+    for group in ("accuracies", "cross_entropies"):
+        for objective, aggregate in values.get(group, {}).items():
+            TrainingHistory._metric(aggregate, group, label)
+            if any(objective not in d.get(group, {}) for d in draws):
+                raise ValueError(f"{label}: missing draw objective")
+            pooled = sum(d[group][objective] * d["sample_count"] for d in draws) / total
+            if not math.isclose(pooled, aggregate, rel_tol=1e-6, abs_tol=1e-8):
+                raise ValueError(f"{label}: draw {group} disagree with aggregate")
+
+
 class TrainingHistory:
     """An independent copy of native metrics, with explicit evidence validation.
 
@@ -237,6 +291,8 @@ class TrainingHistory:
 
     @staticmethod
     def _validate_measurement(values, label):
+        if "draws" in values:
+            _validate_draw_records(values, label)
         for key in ("loss", "accuracy", "cross_entropy"):
             if values.get(key) is not None:
                 TrainingHistory._metric(values[key], key, label)

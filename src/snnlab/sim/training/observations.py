@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import torch
 
+from snnlab.sim.training.observers import ObservationReducer, validate_reducers
+
 if TYPE_CHECKING:
     from snnlab.sim.inputs.bindings import InputBinding
 
@@ -25,17 +27,33 @@ class ObservationProbe:
     seed: int = 0
     split: Literal["reference", "validation"] = "reference"
     protocol: Mapping = field(default_factory=dict)
+    observers: Mapping[str, ObservationReducer] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class EpochObservations:
+    """Opt-in summaries on fixed epoch states and effective optimiser updates.
+
+    validation_observers finalise independently per encoding draw. Probe-local
+    observers do not require targets. per_draw_validation adds classification
+    records alongside pooled metrics; global_gradient_norm measures one joint
+    pre-clip norm per effective update, after microbatch accumulation.
+    """
+
     population_rates: Sequence[str] = field(default_factory=tuple)
     parameter_norms: Sequence[str] = field(default_factory=tuple)
     output_activity: Sequence[str] = field(default_factory=tuple)
     gradient_norms: Sequence[str] = field(default_factory=tuple)
     probes: Mapping[str, ObservationProbe] = field(default_factory=dict)
+    validation_observers: Mapping[str, ObservationReducer] = field(default_factory=dict)
+    per_draw_validation: bool = False
+    global_gradient_norm: bool = False
 
     def validate(self, graph, parameters):
+        for flag in (self.per_draw_validation, self.global_gradient_norm):
+            if not isinstance(flag, bool):
+                raise TypeError("observation flags must be bool")
+        validate_reducers(self.validation_observers, graph)
         populations = {row["id"]: row for row in graph["populations"]}
         for field_name in (
             "population_rates",
@@ -79,6 +97,33 @@ class EpochObservations:
                 or probe.seed < 0
             ):
                 raise ValueError(f"{name}: invalid probe split or seed")
+            validate_reducers(probe.observers, graph, probe=True)
+
+    def extensions_contract(self):
+        """Keep the original v1 contract byte-for-byte when no additions are used."""
+        if not (
+            self.validation_observers
+            or self.per_draw_validation
+            or self.global_gradient_norm
+            or any(p.observers for p in self.probes.values())
+        ):
+            return {}
+        return {
+            "schema": "snnlab.epoch-observations/v2",
+            "global_gradient_norm": self.global_gradient_norm,
+            "per_draw_validation": self.per_draw_validation,
+            "validation_observers": {
+                name: spec.contract()
+                for name, spec in sorted(self.validation_observers.items())
+            },
+            "probe_observers": {
+                name: {
+                    key: spec.contract()
+                    for key, spec in sorted(probe.observers.items())
+                }
+                for name, probe in sorted(self.probes.items())
+            },
+        }
 
 
 @contextmanager
@@ -161,13 +206,40 @@ class ActivityMeasurements:
 
 
 class GradientMeasurements:
-    def __init__(self, names, state=None):
+    def __init__(self, names, state=None, *, global_norm=False):
         self.names = tuple(names)
         self.state = state or {
             "updates": 0,
             "counts": dict.fromkeys(names, 0),
             "pre": dict.fromkeys(names, 0.0),
             "post": dict.fromkeys(names, 0.0),
+        }
+        self.global_norm = global_norm
+        self.global_state = self.state.pop(
+            "global", {"sum": 0.0, "max": 0.0, "count": 0}
+        )
+
+    def add_global(self, norm):
+        dtype = torch.float32 if norm.device.type == "mps" else torch.float64
+        norm = norm.detach().to(dtype=dtype)
+        for key in ("sum", "max"):
+            if not isinstance(self.global_state[key], torch.Tensor):
+                self.global_state[key] = torch.tensor(
+                    self.global_state[key], device=norm.device, dtype=dtype
+                )
+        self.global_state["sum"].add_(norm)
+        self.global_state["max"] = torch.maximum(self.global_state["max"], norm)
+        self.global_state["count"] += 1
+
+    def checkpoint_state(self):
+        if not self.global_norm:
+            return self.state
+        return {
+            **self.state,
+            "global": {
+                key: float(value) if key != "count" else value
+                for key, value in self.global_state.items()
+            },
         }
 
     def add(self, before, parameters):
@@ -179,7 +251,7 @@ class GradientMeasurements:
                 self.state["post"][name] += finite_norm(parameters[name].grad)
 
     def finish(self):
-        return {
+        result = {
             "pre_clip_l2_norm": {
                 name: self.state["pre"][name] / self.state["counts"][name]
                 if self.state["counts"][name]
@@ -200,6 +272,15 @@ class GradientMeasurements:
             "aggregation": "mean_over_epoch_updates_with_gradient",
             "status": "ok" if self.state["updates"] else "no_updates",
         }
+        if self.global_norm:
+            state = self.checkpoint_state()["global"]
+            result["global_pre_clip_l2_norm"] = {
+                "mean": state["sum"] / state["count"] if state["count"] else None,
+                "max": state["max"] if state["count"] else None,
+                "updates": state["count"],
+                "status": "ok" if state["count"] else "no_updates",
+            }
+        return result
 
 
 def validate_observation_state(state, contract, data_state, completed_updates):
@@ -234,10 +315,33 @@ def validate_observation_state(state, contract, data_state, completed_updates):
     names = set(contract["gradient_norms"])
     if (
         not isinstance(gradients, dict)
-        or set(gradients) != {"updates", "counts", "pre", "post"}
+        or set(gradients)
+        != (
+            {"updates", "counts", "pre", "post"}
+            | ({"global"} if contract.get("global_gradient_norm") else set())
+        )
         or gradients["updates"] != batch
     ):
         raise ValueError("checkpoint partial-epoch gradient coordinates are invalid")
+    if contract.get("global_gradient_norm"):
+        global_state = gradients["global"]
+        if (
+            not isinstance(global_state, dict)
+            or set(global_state) != {"sum", "max", "count"}
+            or type(global_state["count"]) is not int
+            or global_state["count"] != batch
+            or any(
+                type(global_state[key]) not in (int, float)
+                or not math.isfinite(global_state[key])
+                or global_state[key] < 0
+                for key in ("sum", "max")
+            )
+            or global_state["max"] > global_state["sum"]
+            or (not batch and global_state["sum"] != 0)
+        ):
+            raise ValueError(
+                "checkpoint global gradient observation values are invalid"
+            )
     for key in ("counts", "pre", "post"):
         if not isinstance(gradients[key], dict) or set(gradients[key]) != names:
             raise ValueError("checkpoint gradient observation coverage is invalid")

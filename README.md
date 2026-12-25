@@ -43,6 +43,8 @@ in `DiagramTheme`. See the [layout API](https://snnlab.eoinmurray.info/api/viz#d
 
 Native training also supports online minibatch metrics, validation-only epoch evaluation, stratified schedules with configurable tails, and immutable epoch progress callbacks. See `examples/native-training/example.py` for partial checkpoint resume and final/selected checkpoints, and the [execution policies](docs/content/docs/api/sim#inputs-and-execution-settings.mdx) for measurement and RNG contracts.
 
+For compact reference timing and stochastic validation summaries, run `uv run python examples/training-observations/example.py`. Named custom reducers consume requested detached signal/prediction snapshots from existing evaluation forwards. Optional per-draw validation records and global gradient norms before clipping persist through checkpoint resume. See the [worked guide](https://snnlab.eoinmurray.info/training#reference-timing-stochastic-validation-and-gradients) for data ownership, aggregation, output fields and memory costs, or its [local source](examples/training-observations/example.mdx).
+
 Use `sim.TrainingHistory` and `sim.NetworkSnapshot` to read native experiment evidence,
 `sim.DatasetSnapshot` for named partitions with original sample identities, and explicit
 result exporters for portable metrics/recordings. NumPy results include retained recordings

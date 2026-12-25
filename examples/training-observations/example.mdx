@@ -1,0 +1,67 @@
+---
+title: Training observations
+description: Reduce reference spike timing and stochastic validation batches into compact scientific summaries.
+---
+
+## Reference timing, stochastic validation and gradients
+
+This example records how a fixed reference fires, how classification varies across stochastic encodings, and how large the gradients were before clipping. It uses a tiny synthetic two-class dataset, one fixed unlabelled reference and three validation encoding draws. The results demonstrate measurement contracts, not classification performance on real data.
+
+![Two spike input channels drive two spiking leaky-integrator cells. Mean pre-reset voltage produces the two classification scores.](/training-observations/network.png)
+
+Download the [complete script](/training-observations/example.py) into `examples/training-observations/example.py`, or run it directly in a repository checkout:
+
+```sh
+uv run python examples/training-observations/example.py
+```
+
+Graphviz's `dot` executable is required for the network diagram. The script runs on CPU and requires no dataset download. Every run replaces its own `results/` directory and starts training from scratch. It writes `network.png`, a synthetic `data.npz`, compact epoch records in `epochs.json`, and a resumable `checkpoint/`, without saving rasters in history. Sibling source files are preserved.
+
+### Define the measurements
+
+`ReferenceTiming` requests `E.spikes`, with axes `[time, batch, neuron]`. It sums squared population spike counts over time, then normalises by sample count or total spikes. Equal spike totals can produce different values when spikes occur together rather than at separate times. These are illustrative timing-sensitive statistics, not calibrated rhythmicity scores. They depend on timestep and presentation duration; compare runs using the same recording window and discretisation. Silence produces an explicit `None` and `no_spikes` status.
+
+`AccuracyByRate` requests output logits named `scores` and integer targets named `label`. It groups exact correct/example counts by `batch.metadata.encoder.selected_rates_hz`, the actual categorical rate chosen for each example. It does not average batch accuracies, so the short last batch receives its correct weight. Here, five examples are evaluated in batches of two, two and one for each of the three draw seeds `(7, 11, 19)`.
+
+Each observer uses a factory receiving immutable configuration and returning an accumulator with `add(batch)` and `finish()`. There is a fresh accumulator for each reference or validation draw. The tensors are detached copies on the execution device; containers are immutable and tensor contents follow a no-mutation convention. Reduce them during the callback and retain only compact state. Calling `.cpu()` or converting tensors to Python scalars can synchronise an accelerator.
+
+### Complete script
+
+```python
+{{SCRIPT}}
+```
+
+### Read the records
+
+Read `validation_draws` for each draw's seed, sample count, objective correct counts, accuracy, unpenalised cross-entropy and total loss. Read `observations.validation.observer_draws` for grouped accuracy and `observations.probes.reference.observer_draws` for reference timing. `observations.gradients.global_pre_clip_l2_norm` contains the mean, maximum and count over effective optimiser updates before clipping. Epoch zero has no gradient updates. Initial validation follows `TrainingMetrics.initial`.
+
+```python
+import json
+from pathlib import Path
+
+rows = json.loads(
+    Path("examples/training-observations/results/epochs.json").read_text()
+)
+last = rows[-1]
+draw = last["validation_draws"][0]
+print(draw["seed"], draw["sample_count"])
+print(draw["correct"]["objective[0]"])
+print(draw["cross_entropies"]["objective[0]"])
+reference = last["observations"]["probes"]["reference"]
+print(reference["observer_draws"][0]["observers"]["timing"]["values"])
+print(last["observations"]["gradients"]["global_pre_clip_l2_norm"])
+```
+
+The selected input rates are in Hz. Accuracies are fractions from zero to one; cross-entropy uses natural logarithms. Per-draw `loss` includes any configured objective weights and regularisation, while `cross_entropies` contains unweighted, unpenalised objective values. The global norm combines gradients in their stored parameter scaling; it is not a single calibrated physical unit across differently scaled parameters. A measured norm of zero differs from epoch zero's `mean=None`, `max=None`, `updates=0`, `status="no_updates"`.
+
+Each custom observer record also includes `sample_count` and `batch_count` beside its `values`. Population count power has squared spike-count scaling per example; the spike-weighted count divides by total spikes. Neither statistic measures accuracy or defines a new learning objective.
+
+### Execution and resume
+
+The reference forward and validation predictions are reused. Requested spike histories add memory proportional to presentation timesteps, batch size and the selected population sizes. Reducers execute outside CUDA capture. Their factory, `add` and `finish` calls restore the supported process-global RNG states on exit. Use local generators for observer-specific random sequences.
+
+Checkpoints retain completed summaries and partial epoch gradient totals. Resume with the same observer identity, version, configuration and requested fields; increment the observer version whenever its meaning changes. Python callbacks are supplied by the caller again, never saved as executable checkpoint code. The current checkpoint boundary is an effective optimiser update; unfinished evaluation callbacks are not checkpointed.
+
+To exercise mid-epoch resume, use the same training keyword arguments from this script for two calls: limit the first call with `updates=1` and `save_final_checkpoint=...`, then call `sim.train` with that `checkpoint=...` and omit the update limit. Keep the inputs, recipe, measurement configuration and intended epoch schedule unchanged. Do not rerun this script between those calls, because its cleanup intentionally replaces `results/`. The retained history will contain each completed epoch once; missing earlier measurements cannot be reconstructed by adding observers to an old checkpoint.
+
+The [simulation API](https://snnlab.eoinmurray.info/api/sim#observations) documents the complete data contract.

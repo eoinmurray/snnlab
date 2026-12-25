@@ -263,6 +263,15 @@ class DatasetProvider:
                     for i in local
                 ]
                 first = parts[0][0]
+                # Keep per-example encoder evidence when sample-stable batches
+                # are assembled from independently encoded presentations.
+                encoder = copy.deepcopy(parts[0][1]["encoder"])
+                if "selected_rates_hz" in encoder:
+                    encoder["selected_rates_hz"] = [
+                        rate
+                        for _, metadata in parts
+                        for rate in metadata["encoder"]["selected_rates_hz"]
+                    ]
                 return type(first)(
                     BatchInputs(
                         {
@@ -280,6 +289,8 @@ class DatasetProvider:
                     "sample_indices": absolute.tolist(),
                     "sample_ids": list(context.sample_ids),
                     "rng_policy": "sample_v1",
+                    "encoder": encoder,
+                    "sample_metadata": [metadata for _, metadata in parts],
                 }
         with (
             evaluation_rng(spike_seed)

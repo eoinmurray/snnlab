@@ -61,6 +61,7 @@ from snnlab.sim.training.observations import (
     finite_norm,
     validate_observation_state,
 )
+from snnlab.sim.training.observers import EvaluationMeasurements
 from snnlab.sim.training.policies import (
     Batching,
     EpochReport,
@@ -535,6 +536,18 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
     resolved_probes = {}
     if observation_spec is not None:
         observation_spec.validate(graph, model.parameter_map())
+        if (
+            observation_spec.validation_observers
+            or observation_spec.per_draw_validation
+        ) and (validation_data is None or metric_policy.validation != "epoch"):
+            raise ValueError(
+                "validation observers and per-draw records require enabled validation evaluation"
+            )
+        for name, observer in observation_spec.validation_observers.items():
+            if missing := set(observer.targets) - validation_data[1].keys():
+                raise ValueError(
+                    f"observer {name}: unknown validation targets {sorted(missing)}"
+                )
         for name, probe in sorted(observation_spec.probes.items()):
             with evaluation_rng(probe.seed):
                 resolved_probes[name] = resolve_data(probe, observation_only=True)[0]
@@ -570,6 +583,7 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
                 }
                 for name, data in resolved_probes.items()
             },
+            **observation_spec.extensions_contract(),
         }
     )
     batching = spec.batching or Batching(
@@ -785,6 +799,9 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
         copy.deepcopy(observation_saved["gradients"])
         if observation_saved is not None
         else None,
+        global_norm=observation_spec.global_gradient_norm
+        if observation_spec is not None
+        else False,
     )
     reporting_saved = resumed.reporting_state if resumed is not None else None
     if reporting_saved is not None:
@@ -1070,7 +1087,7 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
                 {
                     "contract": observation_contract,
                     "history": epoch_history,
-                    "gradients": gradient_measurements.state,
+                    "gradients": gradient_measurements.checkpoint_state(),
                 }
             )
             if observation_contract is not None
@@ -1175,8 +1192,49 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
         )
     )
 
-    def evaluate_split(inputs, targets, *, probe_name=None, test=False):
+    def evaluate_split(inputs, targets, *, probe_name=None, test=False, epoch=0):
         sample_count = dataset_sample_count(inputs)
+        is_validation = (
+            not test
+            and probe_name is None
+            and validation_data is not None
+            and inputs is validation_data[0]
+        )
+        reducers = (
+            observation_spec.probes[probe_name].observers
+            if probe_name is not None
+            else observation_spec.validation_observers
+            if is_validation and observation_spec is not None
+            else {}
+        )
+        keep_draws = (
+            is_validation
+            and observation_spec is not None
+            and observation_spec.per_draw_validation
+        )
+        evaluation = EvaluationMeasurements(
+            reducers,
+            keep_metrics=keep_draws,
+            graph=graph,
+            epoch=epoch,
+            updates=completed_updates + executed_updates,
+            split=observation_spec.probes[probe_name].split
+            if probe_name is not None
+            else "validation",
+            probe_name=probe_name,
+            dt_ms=model.plan.dt_ms,
+            duration_ms=dataset_steps_count(inputs) * model.plan.dt_ms,
+        )
+        evaluation_signals = tuple(
+            dict.fromkeys(
+                (required_signals if probe_name is None else ())
+                + tuple(
+                    signal
+                    for reducer in reducers.values()
+                    for signal in reducer.signals
+                )
+            )
+        )
         draws = inputs.draw_seeds if isinstance(inputs, DatasetProvider) else (None,)
         evaluation_batch_size = (
             spec.batching.microbatch_size if spec.batching is not None else None
@@ -1222,7 +1280,8 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
                 else observation_spec.probes[probe_name].seed
             )
             with evaluation_rng(seed), torch.no_grad():
-                for draw_seed in draws:
+                for draw_index, draw_seed in enumerate(draws):
+                    evaluation.begin_draw(draw_index, draw_seed, total_loss)
                     requests = (
                         (
                             torch.arange(
@@ -1234,7 +1293,7 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
                         )
                         for start in range(0, sample_count, evaluation_batch_size)
                     )
-                    for request, evaluation_inputs, _ in iter_batches(
+                    for request, evaluation_inputs, batch_metadata in iter_batches(
                         inputs, requests, prefetch=spec.dataset_prefetch
                     ):
                         indices = request[0]
@@ -1251,9 +1310,7 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
                                 else {}
                             ),
                             diagnostics=False,
-                            required_signals=required_signals
-                            if probe_name is None
-                            else (),
+                            required_signals=evaluation_signals,
                             observation_populations=()
                             if test
                             else observation_populations,
@@ -1266,6 +1323,13 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
                             measurements.add(
                                 forward.metrics.get("population_observations", {})
                             )
+                        evaluation.observe(
+                            signals,
+                            forward.outputs,
+                            evaluation_targets,
+                            indices,
+                            batch_metadata,
+                        )
                         if probe_name is not None:
                             continue
                         loss, components = compute_loss(
@@ -1286,7 +1350,9 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
                                     cross_entropies.get(name, 0.0)
                                     + _reporting_scalar(raw) * count
                                 )
+                                evaluation.add_cross_entropy(name, raw, count)
                         total_loss += _reporting_scalar(loss) * count
+                        evaluation.add_loss(loss, count)
                         for name, value in components.items():
                             components_total[name] = (
                                 components_total.get(name, 0.0)
@@ -1298,9 +1364,12 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
                             prediction = forward.outputs[
                                 output_ids[objective["prediction"]]
                             ].argmax(dim=-1)
-                            correct[f"objective[{i}]"] += (
+                            hits = (
                                 prediction == evaluation_targets[objective["target"]]
                             ).sum()
+                            correct[f"objective[{i}]"] += hits
+                            evaluation.add_correct(f"objective[{i}]", hits)
+                    evaluation.finish_draw(sample_count, _host_metrics)
         finally:
             model.train(was_training)
         packed = _host_metrics(
@@ -1336,6 +1405,7 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
             metrics["observation"] = measurements.finish()
             metrics["observation"]["input_protocol"] = inputs.protocol
             metrics["observation"]["evaluation_seed"] = seed
+        evaluation.attach(metrics)
         if isinstance(inputs, DatasetProvider):
             metrics["encoding_draws"] = list(draws)
         return metrics
@@ -1378,7 +1448,7 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
             timing.switch(
                 "train_evaluation" if split == "train" else "validation", epoch
             )
-            metrics = evaluate_split(inputs, targets)
+            metrics = evaluate_split(inputs, targets, epoch=epoch)
             timing.switch("reporting", epoch)
             if split == selection.split:
                 selection_metrics = metrics
@@ -1395,7 +1465,9 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
             observations["probes"] = {}
             for name, inputs in resolved_probes.items():
                 timing.switch("validation", epoch)
-                measurement = evaluate_split(inputs, {}, probe_name=name)["observation"]
+                measurement = evaluate_split(inputs, {}, probe_name=name, epoch=epoch)[
+                    "observation"
+                ]
                 timing.switch("reporting", epoch)
                 observations["probes"][name] = {
                     **measurement,
@@ -1425,7 +1497,8 @@ def train(spec: ExecutionSpec) -> ExecutionResult:  # noqa: C901
                 }
             )
             gradient_measurements = GradientMeasurements(
-                observation_spec.gradient_norms
+                observation_spec.gradient_norms,
+                global_norm=observation_spec.global_gradient_norm,
             )
         if persist_reporting:
             row.update(

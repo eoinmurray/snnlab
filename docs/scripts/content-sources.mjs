@@ -12,7 +12,7 @@ export const contentTasks = [
     'current-lif', 'customisation', 'hodgkin-huxley', 'meanfield', 'animated-neuron', 'plasticity',
   ].map(name => ({
     script: `sync-${name}.ts`,
-    examples: name === 'training' ? [name, 'native-training', 'native-finetuning'] : [name],
+    examples: name === 'training' ? [name, 'native-training', 'native-finetuning', 'training-observations'] : [name],
   })),
   {
     script: 'sync-benchmarks.ts',

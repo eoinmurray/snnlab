@@ -18,6 +18,9 @@ test('maps authoring sources to generators without watching generated output as 
   expect(syncScriptFor(file('../../examples/quickstart/example.py'))).toBe('sync-quickstart.ts');
   expect(syncScriptFor(file('../../examples/training/results/network.png'))).toBe('sync-training.ts');
   expect(syncScriptFor(file('../../examples/native-training/example.py'))).toBe('sync-training.ts');
+  for (const name of ['example.py', 'example.mdx', 'results/network.png']) {
+    expect(syncScriptFor(file(`../../examples/training-observations/${name}`))).toBe('sync-training.ts');
+  }
   expect(syncScriptFor(file('../../examples/animated-neuron/results/recording.json'))).toBe('sync-animated-neuron.ts');
   expect(syncScriptFor(file('../../examples/streaming/example.mdx'))).toBe('sync-streaming.ts');
   expect(syncScriptFor(file('../../examples/streaming/example.py'))).toBe('sync-streaming.ts');

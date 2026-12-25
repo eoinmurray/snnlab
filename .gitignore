@@ -28,3 +28,5 @@ examples/customisation/results/network.bundle/
 examples/native-finetuning/results/*
 !/examples/native-finetuning/results/network.png
 benchmarks/native-finetuning/results/
+/examples/training-observations/results/*
+!/examples/training-observations/results/network.png

@@ -203,8 +203,13 @@ def _capture_and_clip_gradients(context, update, update_count):
         if name in gradient_names and parameter.grad is not None
     }
     clip = context.training_recipe.get("gradient_clip")
+    global_requested = (
+        context.observation_spec is not None
+        and context.observation_spec.global_gradient_norm
+    )
+    norm = None
     if clip is not None:
-        torch.nn.utils.clip_grad_norm_(
+        norm = torch.nn.utils.clip_grad_norm_(
             [
                 parameter
                 for group in context.optimizer_groups
@@ -219,6 +224,16 @@ def _capture_and_clip_gradients(context, update, update_count):
     ):
         raise RuntimeError("nonfinite combined gradient")
     if context.observation_spec is not None:
+        if global_requested:
+            if norm is None:
+                gradients = [
+                    p.grad
+                    for group in context.optimizer_groups
+                    for p in group["params"]
+                    if p.requires_grad and p.grad is not None
+                ]
+                norm = torch.nn.utils.get_total_norm(gradients, norm_type=2.0)
+            context.gradient_measurements().add_global(norm.to(context.device))
         context.gradient_measurements().add(before_clip, context.parameter_map)
     return before_clip
 

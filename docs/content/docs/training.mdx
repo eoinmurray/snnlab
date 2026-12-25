@@ -1008,3 +1008,243 @@ See the [API contracts](/api/sim#coordinated-inputs-and-presentation-state) for
 RNG invariance, state units and queue semantics, accumulation boundaries,
 weights-only initialization and performance fallbacks. Run the script directly;
 it generates only local synthetic data and does not download MNIST.
+
+
+## Reference timing, stochastic validation and gradients
+
+This example records how a fixed reference fires, how classification varies across stochastic encodings, and how large the gradients were before clipping. It uses a tiny synthetic two-class dataset, one fixed unlabelled reference and three validation encoding draws. The results demonstrate measurement contracts, not classification performance on real data.
+
+![Two spike input channels drive two spiking leaky-integrator cells. Mean pre-reset voltage produces the two classification scores.](/training-observations/network.png)
+
+Download the [complete script](/training-observations/example.py) into `examples/training-observations/example.py`, or run it directly in a repository checkout:
+
+```sh
+uv run python examples/training-observations/example.py
+```
+
+Graphviz's `dot` executable is required for the network diagram. The script runs on CPU and requires no dataset download. Every run replaces its own `results/` directory and starts training from scratch. It writes `network.png`, a synthetic `data.npz`, compact epoch records in `epochs.json`, and a resumable `checkpoint/`, without saving rasters in history. Sibling source files are preserved.
+
+### Define the measurements
+
+`ReferenceTiming` requests `E.spikes`, with axes `[time, batch, neuron]`. It sums squared population spike counts over time, then normalises by sample count or total spikes. Equal spike totals can produce different values when spikes occur together rather than at separate times. These are illustrative timing-sensitive statistics, not calibrated rhythmicity scores. They depend on timestep and presentation duration; compare runs using the same recording window and discretisation. Silence produces an explicit `None` and `no_spikes` status.
+
+`AccuracyByRate` requests output logits named `scores` and integer targets named `label`. It groups exact correct/example counts by `batch.metadata.encoder.selected_rates_hz`, the actual categorical rate chosen for each example. It does not average batch accuracies, so the short last batch receives its correct weight. Here, five examples are evaluated in batches of two, two and one for each of the three draw seeds `(7, 11, 19)`.
+
+Each observer uses a factory receiving immutable configuration and returning an accumulator with `add(batch)` and `finish()`. There is a fresh accumulator for each reference or validation draw. The tensors are detached copies on the execution device; containers are immutable and tensor contents follow a no-mutation convention. Reduce them during the callback and retain only compact state. Calling `.cpu()` or converting tensors to Python scalars can synchronise an accelerator.
+
+### Complete script
+
+```python
+"""Compact reference timing, three validation draws and global gradient norms."""
+
+import json
+import shutil
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from snnlab import lang, sim, viz
+
+OUTPUT_DIR = Path(__file__).resolve().parent / "results"
+
+
+class ReferenceTiming:
+    def __init__(self, config):
+        self.count = self.power = self.samples = 0
+
+    def add(self, batch):
+        counts = batch.signals["E.spikes"].sum(-1)
+        self.count += float(counts.sum())
+        self.power += float(counts.square().sum())
+        self.samples += batch.sample_count
+
+    def finish(self):
+        return {
+            "population_count_power": self.power / self.samples,
+            "spike_weighted_population_count": self.power / self.count
+            if self.count
+            else None,
+            "status": "ok" if self.count else "no_spikes",
+        }
+
+
+class AccuracyByRate:
+    def __init__(self, config):
+        self.groups = {}
+
+    def add(self, batch):
+        correct = (
+            (batch.predictions["scores"].argmax(-1) == batch.targets["label"])
+            .cpu()
+            .tolist()
+        )
+        for rate, hit in zip(
+            batch.metadata.encoder.selected_rates_hz, correct, strict=True
+        ):
+            group = self.groups.setdefault(str(rate), {"examples": 0, "correct": 0})
+            group["examples"] += 1
+            group["correct"] += int(hit)
+
+    def finish(self):
+        return {
+            key: {**group, "accuracy": group["correct"] / group["examples"]}
+            for key, group in self.groups.items()
+        }
+
+
+def prepare_results():
+    if OUTPUT_DIR.is_symlink():
+        OUTPUT_DIR.unlink()
+    elif OUTPUT_DIR.exists():
+        shutil.rmtree(OUTPUT_DIR)
+    OUTPUT_DIR.mkdir(parents=True)
+
+
+def main():
+    prepare_results()
+    features = np.array(
+        [[1, 0], [0, 1], [1, 0.1], [0.1, 1], [0.8, 0.2]], dtype=np.float32
+    )
+    snapshot = OUTPUT_DIR / "data.npz"
+    np.savez(
+        snapshot,
+        features=features,
+        labels=np.array([0, 1, 0, 1, 0]),
+        sample_ids=np.arange(100, 105),
+    )
+
+    net = lang.Network("training_observations", dt=1 * lang.ms)
+    events = net.input(
+        "events", shape=("time", "batch", 2), signal_type="spikes", unit="spike"
+    )
+    cells = net.population(
+        "E",
+        size=2,
+        neuron=lang.LeakyIntegrator(tau=2 * lang.ms, soft_reset_threshold=1.0),
+        spiking=True,
+    )
+    drive = net.connect(
+        events,
+        cells.excitatory,
+        name="drive",
+        synapse=lang.LeakyIntegrator(tau=2 * lang.ms),
+        weight=lang.LowerClampedNormal(4, 0.1),
+    )
+    scores = lang.reduce(
+        cells.pre_reset_voltage, operation="mean", over="time", name="mean"
+    )
+    net.output("scores", scores)
+    recipe = lang.TrainSpec(
+        objectives=[lang.CrossEntropy(prediction=scores, target="label")],
+        parameter_groups=[lang.ParameterGroup([drive.weight], name="weights", lr=0.01)],
+        optimizer=lang.AdamW(weight_decay=0),
+        gradient_clip=0.01,
+    )
+    bundle = lang.compile(net, training=recipe)
+    viz.render_diagram(
+        lang.diagram(bundle, view="expanded"),
+        OUTPUT_DIR / "network.png",
+        scale=2,
+    )
+
+    def data(split):
+        return sim.DatasetSnapshotBinding(
+            path=snapshot,
+            input_id="events",
+            dataset_id="tiny-two-class",
+            split=split,
+            encoder=sim.DatasetEncoder(
+                "rate_poisson",
+                duration_ms=20,
+                rates_hz=(200, 500, 900),
+                seed=11,
+                rng_policy="sample_v1",
+            ),
+            target_id="label",
+            sample_ids_key="sample_ids",
+        )
+
+    reference = torch.zeros(20, 1, 2)
+    reference[::2, 0, 0] = 1
+    result = sim.train(
+        graph=bundle.graph,
+        training=bundle.training,
+        input_bindings=(data("train"),),
+        validation=sim.ValidationSpec(
+            input_bindings=(data("validation"),), encoding_seeds=(7, 11, 19)
+        ),
+        epochs=2,
+        batch_size=2,
+        device="cpu",
+        performance=sim.Performance(compile_mode=None, dataset_prefetch=2),
+        diagnostics=False,
+        observations=sim.EpochObservations(
+            per_draw_validation=True,
+            global_gradient_norm=True,
+            validation_observers={
+                "accuracy_by_rate": sim.ObservationReducer(
+                    AccuracyByRate,
+                    identity="example.accuracy_by_rate",
+                    predictions=("scores",),
+                    targets=("label",),
+                )
+            },
+            probes={
+                "reference": sim.ObservationProbe(
+                    input_bindings=(sim.DenseArrayBinding("events", reference),),
+                    observers={
+                        "timing": sim.ObservationReducer(
+                            ReferenceTiming,
+                            identity="example.reference_timing",
+                            signals=("E.spikes",),
+                        )
+                    },
+                )
+            },
+        ),
+        save_final_checkpoint=OUTPUT_DIR / "checkpoint",
+    )
+    (OUTPUT_DIR / "epochs.json").write_text(
+        json.dumps(result.metrics["epochs"], indent=2, allow_nan=False) + "\n"
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### Read the records
+
+Read `validation_draws` for each draw's seed, sample count, objective correct counts, accuracy, unpenalised cross-entropy and total loss. Read `observations.validation.observer_draws` for grouped accuracy and `observations.probes.reference.observer_draws` for reference timing. `observations.gradients.global_pre_clip_l2_norm` contains the mean, maximum and count over effective optimiser updates before clipping. Epoch zero has no gradient updates. Initial validation follows `TrainingMetrics.initial`.
+
+```python
+import json
+from pathlib import Path
+
+rows = json.loads(
+    Path("examples/training-observations/results/epochs.json").read_text()
+)
+last = rows[-1]
+draw = last["validation_draws"][0]
+print(draw["seed"], draw["sample_count"])
+print(draw["correct"]["objective[0]"])
+print(draw["cross_entropies"]["objective[0]"])
+reference = last["observations"]["probes"]["reference"]
+print(reference["observer_draws"][0]["observers"]["timing"]["values"])
+print(last["observations"]["gradients"]["global_pre_clip_l2_norm"])
+```
+
+The selected input rates are in Hz. Accuracies are fractions from zero to one; cross-entropy uses natural logarithms. Per-draw `loss` includes any configured objective weights and regularisation, while `cross_entropies` contains unweighted, unpenalised objective values. The global norm combines gradients in their stored parameter scaling; it is not a single calibrated physical unit across differently scaled parameters. A measured norm of zero differs from epoch zero's `mean=None`, `max=None`, `updates=0`, `status="no_updates"`.
+
+Each custom observer record also includes `sample_count` and `batch_count` beside its `values`. Population count power has squared spike-count scaling per example; the spike-weighted count divides by total spikes. Neither statistic measures accuracy or defines a new learning objective.
+
+### Execution and resume
+
+The reference forward and validation predictions are reused. Requested spike histories add memory proportional to presentation timesteps, batch size and the selected population sizes. Reducers execute outside CUDA capture. Their factory, `add` and `finish` calls restore the supported process-global RNG states on exit. Use local generators for observer-specific random sequences.
+
+Checkpoints retain completed summaries and partial epoch gradient totals. Resume with the same observer identity, version, configuration and requested fields; increment the observer version whenever its meaning changes. Python callbacks are supplied by the caller again, never saved as executable checkpoint code. The current checkpoint boundary is an effective optimiser update; unfinished evaluation callbacks are not checkpointed.
+
+To exercise mid-epoch resume, use the same training keyword arguments from this script for two calls: limit the first call with `updates=1` and `save_final_checkpoint=...`, then call `sim.train` with that `checkpoint=...` and omit the update limit. Keep the inputs, recipe, measurement configuration and intended epoch schedule unchanged. Do not rerun this script between those calls, because its cleanup intentionally replaces `results/`. The retained history will contain each completed epoch once; missing earlier measurements cannot be reconstructed by adding observers to an old checkpoint.
+
+The [simulation API](https://snnlab.eoinmurray.info/api/sim#observations) documents the complete data contract.
