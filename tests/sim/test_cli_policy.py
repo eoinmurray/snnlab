@@ -1,12 +1,13 @@
 """The CLI executes graph bundles and rejects retired network controls."""
 
 import json
+from argparse import Namespace
 
 import numpy as np
 import pytest
 
 from snnlab.lang.compilation.serialization import digest
-from snnlab.sim.cli import main, parse_args
+from snnlab.sim.cli import execution_spec_from_args, main, parse_args
 from tests.sim._bundle_builders import ping_classifier
 from tests.sim._execution_builders import direct_train_bundle
 
@@ -109,3 +110,13 @@ def test_training_uses_recipe_epochs_and_honors_explicit_zero(tmp_path, epochs):
     expected_epochs = bundle.training["epochs"] if epochs is None else epochs
     assert metrics["batch_counts"]["optimizer_updates"] == max(1, expected_epochs)
     assert metrics["updates"] == []
+
+
+@pytest.mark.parametrize("command", ["sim", "train"])
+def test_cli_defaults_to_highest_precision_with_explicit_auto_opt_in(command):
+    default = parse_args([command])
+    assert default.precision == "highest"
+    assert execution_spec_from_args(default).precision == "highest"
+    automatic = parse_args([command, "--precision", "auto"])
+    assert execution_spec_from_args(automatic).precision == "auto"
+    assert execution_spec_from_args(Namespace(mode=command)).precision == "highest"

@@ -106,7 +106,7 @@ class GraphExecutor(nn.Module):
         compile_mode: Literal["default"] | None = "default",
         compile_block_steps: int | Literal["auto"] = "auto",
         projection_mode: Literal["fast", "strict"] = "fast",
-        precision: Literal["auto", "highest"] = "auto",
+        precision: Literal["auto", "highest"] = "highest",
         cuda_graphs: Literal["auto", "off"] = "auto",
     ):
         super().__init__()

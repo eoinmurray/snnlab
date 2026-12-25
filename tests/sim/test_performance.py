@@ -15,13 +15,13 @@ from tests.sim.test_execution_api import inputs
 from tests.sim.test_training_replay import compare, request
 
 
-def test_policy_is_immutable_keyword_only_and_has_unchanged_defaults():
+def test_policy_is_immutable_keyword_only_and_defaults_to_highest_precision():
     policy = sim.Performance()
     assert asdict(policy) == {
         "compile_mode": "default",
         "compile_block_steps": "auto",
         "cuda_graphs": "auto",
-        "precision": "auto",
+        "precision": "highest",
         "fused_optimizer": "auto",
         "dataset_prefetch": 1,
         "projection_mode": "fast",
@@ -111,6 +111,9 @@ def test_build_reports_preparation_without_claiming_work_was_executed():
     policy = sim.Performance(compile_mode=None)
     result = sim.build(**kwargs, performance=policy)
     report = result.metrics["performance"]
+    assert result.model.precision == "highest"
+    direct = sim.GraphExecutor(sim.plan_graph(kwargs["graph"]), compile_mode=None)
+    assert direct.precision == "highest"
     assert report["requested"] == asdict(policy)
     assert report["resolved"]["precision"]["autocast"] == "not_run"
     assert report["resolved"]["cuda_graphs"]["selected"] == "not_run"

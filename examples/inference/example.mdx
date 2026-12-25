@@ -13,8 +13,8 @@ The diagram is generated from the saved bundle. This walkthrough loads that netw
 
 Use `simulate` with `checkpoint` to run inference with learned weights. It accepts
 the same immutable [Performance policy](/api/sim#performance) as
-training. Omission enables the automatic defaults; for example,
-`performance=Performance(precision="highest")` disables automatic CUDA BF16/TF32.
+training. Precision defaults to `"highest"`;
+`performance=Performance(precision="auto")` opts into CUDA BF16/TF32.
 Import `Performance` from `snnlab.sim`. It controls execution settings; load the
 trained weights separately with `checkpoint` as below.
 

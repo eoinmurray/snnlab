@@ -139,9 +139,9 @@ for a complete runnable network and input-window example.
 ```python
 from snnlab.sim import Performance
 
-performance = Performance()  # Automatic settings; also used when omitted.
+performance = Performance()  # Highest precision; also used when omitted.
 eager = Performance(compile_mode=None, cuda_graphs="off")
-full_precision = Performance(precision="highest")
+reduced_precision = Performance(precision="auto")
 ```
 
 When compilation is enabled, CPU/CUDA kernels and network blocks use Inductor's
@@ -156,10 +156,10 @@ execution reports also include it under `performance.resolved.compiler_wrapper`.
 Native dispatch adds compilation cost and does not guarantee an end-to-end gain.
 
 Defaults enable compilation, device-selected blocks (CUDA 16 / MPS 4 / CPU 1),
-eligible CUDA replay, native CUDA BF16/TF32, fused CUDA Adam/AdamW, one dataset
+eligible CUDA replay, highest precision, fused CUDA Adam/AdamW, one dataset
 batch of prefetch and fast projection arithmetic. Optimizer fusion applies only
 to training; prefetch applies only to dataset providers. CPU/MPS retain ordinary
-precision. Compilation/capture add startup cost, so short runs can favor eager
+precision. Opt into CUDA BF16/TF32 with `precision="auto"`. Compilation/capture add startup cost, so short runs can favor eager
 execution. Reuse an immutable policy with `performance=performance`; device,
 batch size, metrics, timing and recording remain on the call. Existing separate
 performance keywords warn and cannot be combined with a non-`None` policy.
@@ -287,8 +287,8 @@ individual-kernel loop. `compile_mode=None` remains fully eager.
 Runtime floating state follows model dtype, including recurrent `.half()` and
 `.bfloat16()` execution with matching inputs. Counters remain integer; MPS cannot
 use float64. Compiled kernels preserve intermediate dtype rounding and report
-`snnlab.eager-precision-casts/v1` in forward metrics. CUDA float32 models default to supported BF16 autocast and TF32;
-`precision="highest"` opts out. Built-in Poisson inputs generate
+`snnlab.eager-precision-casts/v1` in forward metrics. CUDA models default to `precision="highest"`, preserving the model dtype;
+`precision="auto"` opts into supported BF16 autocast and TF32. Built-in Poisson inputs generate
 spikes on the selected device from compact rates/features. Accelerator encoding
 records `snnlab.poisson-device/v1`; CPU draws retain their stream, while
 cross-device bitwise equivalence is not promised. Event datasets are indexed once

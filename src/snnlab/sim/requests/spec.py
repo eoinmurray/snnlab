@@ -91,7 +91,7 @@ class ExecutionSpec:
     projection_mode: Literal["fast", "strict"] = "fast"
     extension_validation: Literal["strict", "structural"] = "structural"
     compile_mode: Literal["default"] | None = "default"
-    precision: Literal["auto", "highest"] = "auto"
+    precision: Literal["auto", "highest"] = "highest"
     dataset_prefetch: int = 1
     timing_mode: Literal["synchronized", "enqueue"] = "synchronized"
     training_timing: bool = False

@@ -13,7 +13,8 @@ from typing import Literal
 class Performance:
     """Execution optimizations shared by build, simulate, train and prepared streams.
 
-    Defaults preserve the automatic execution policy. Compilation and capture
+    Defaults use highest precision with automatic execution optimizations.
+    Set ``precision="auto"`` to opt into CUDA BF16/TF32. Compilation and capture
     add startup cost; use ``compile_mode=None`` for short eager runs.
     ``fused_optimizer`` applies only to training and ``dataset_prefetch`` only
     to dataset providers. Device, workload and observability stay on the call.
@@ -22,7 +23,7 @@ class Performance:
     compile_mode: Literal["default"] | None = "default"
     compile_block_steps: int | Literal["auto"] = "auto"
     cuda_graphs: Literal["auto", "off"] = "auto"
-    precision: Literal["auto", "highest"] = "auto"
+    precision: Literal["auto", "highest"] = "highest"
     fused_optimizer: Literal["auto", "off"] = "auto"
     dataset_prefetch: int = 1
     projection_mode: Literal["fast", "strict"] = "fast"

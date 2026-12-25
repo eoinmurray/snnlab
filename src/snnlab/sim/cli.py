@@ -56,7 +56,7 @@ def execution_spec_from_args(
         ),
         compile_block_steps=getattr(args, "compile_block_steps", "auto"),
         cuda_graphs=getattr(args, "cuda_graphs", "auto"),
-        precision=getattr(args, "precision", "auto"),
+        precision=getattr(args, "precision", "highest"),
         fused_optimizer=getattr(args, "fused_optimizer", "auto"),
         dataset_prefetch=getattr(args, "dataset_prefetch", 1),
         timing_mode=getattr(args, "timing_mode", "synchronized"),
@@ -160,8 +160,8 @@ def _add_common_arguments(parser):
     parser.add_argument(
         "--precision",
         choices=("auto", "highest"),
-        default="auto",
-        help="Auto uses CUDA BF16 autocast and TF32; highest preserves caller precision.",
+        default="highest",
+        help="Highest preserves caller precision (default); auto uses CUDA BF16 autocast and TF32.",
     )
     parser.add_argument(
         "--cuda-graphs",

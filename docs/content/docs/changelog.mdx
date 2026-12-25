@@ -9,6 +9,12 @@ separate compatibility contracts.
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-25
+
+### Changed
+
+1. Default to `precision="highest"` in `Performance`, execution requests, direct `GraphExecutor` construction and the CLI. CUDA execution preserves the model dtype without automatic BF16 autocast or TF32 matrix multiplication. Set `Performance(precision="auto")` or `--precision auto` to opt into reduced precision for speed. Highest precision does not promote float32 models to float64.
+
 ## [0.34.0] - 2026-11-23
 
 ### Added

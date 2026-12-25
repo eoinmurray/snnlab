@@ -324,7 +324,7 @@ data = result.numpy(batch=0)
 
 The graph and manifest list required extension names and callback references. `lang.load_bundle` and the simulator resolve these references automatically from modules available in the current environment. The graph digest covers the implementation references; Python source and pickled functions are never saved in the bundle. Additional custom state is included in runtime continuation artifacts, so splitting an execution does not reset adaptation or synaptic history.
 
-`Performance()` retains automatic compilation, precision and replay policies.
+`Performance()` uses highest precision with automatic compilation and replay policies.
 This example selects eager execution only with `--eager`. Custom neurons and
 synapses currently use the individual compiled-kernel loop; they do not use
 compiled timestep blocks even when marked capture-safe. The single CPU

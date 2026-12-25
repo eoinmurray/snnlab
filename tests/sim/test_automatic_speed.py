@@ -17,14 +17,14 @@ def test_defaults_and_cpu_fallback():
         spec = ExecutionSpec(kind=kind)
         assert spec.compile_block_steps == "auto"
         assert spec.dataset_prefetch == 1
-        assert spec.precision == "auto"
+        assert spec.precision == "highest"
         assert spec.cuda_graphs == "auto"
     kwargs = request(recurrent=True)
     kwargs.pop("compile_block_steps")
     kwargs.pop("precision")
     result = sim.train(**kwargs)
     assert result.model.compile_block_steps == 1
-    assert result.metrics["precision"] == {"policy": "auto", "autocast": "off"}
+    assert result.metrics["precision"] == {"policy": "highest", "autocast": "off"}
     assert not result.metrics["fused_optimizer"]
 
 
@@ -47,7 +47,7 @@ def test_extension_capture_contract_roundtrip(monkeypatch):
 
 
 @CUDA
-def test_default_amp_replay_matches_same_precision_without_replay():
+def test_opt_in_amp_replay_matches_same_precision_without_replay():
     kwargs = request(device="cuda", recurrent=True, block_steps=4)
     kwargs["precision"] = "auto"
     previous = torch.get_float32_matmul_precision()
@@ -178,7 +178,7 @@ def test_highest_precision_keeps_legacy_cuda_protocol_identity(monkeypatch):
     monkeypatch.setattr(handlers, "resolve_device", lambda _: "cuda")
     highest = ExecutionSpec(kind="train", precision="highest", compile_block_steps=1)
     assert handlers._compilation_protocol({}, highest) == {}
-    automatic = ExecutionSpec(kind="train", compile_block_steps=1)
+    automatic = ExecutionSpec(kind="train", precision="auto", compile_block_steps=1)
     protocol = handlers._compilation_protocol({}, automatic)
     assert protocol["execution_precision"]["policy"] == "auto"
     with pytest.raises(ValueError, match="precision does not match"):

@@ -555,7 +555,7 @@ the learned weights.
 | `compile_mode` | `Literal["default"] \| None = "default"` | Prepare runtime `torch.compile` kernels; `None` selects eager execution and prevents CUDA capture. Compilation happens lazily. |
 | `compile_block_steps` | `int \| Literal["auto"] = "auto"` | Target 16 timesteps per compiled block on CUDA, 4 on MPS and 1 on CPU. Explicit integers 1–64 override this policy; graph compatibility can select the kernel loop. |
 | `cuda_graphs` | `Literal["auto", "off"] = "auto"` | Capture eligible repeated CUDA work with bounded shape caches and explicit fallback reporting. `"off"` disables capture. |
-| `precision` | `Literal["auto", "highest"] = "auto"` | Automatic native CUDA BF16 autocast with float32 parameters and high matmul precision/TF32. CPU/MPS keep ordinary arithmetic. `"highest"` disables SNNLab autocast and selects highest CUDA matmul precision. |
+| `precision` | `Literal["auto", "highest"] = "highest"` | Default `"highest"` preserves model dtype, disables SNNLab autocast and selects highest CUDA matmul precision. Opt-in `"auto"` enables native CUDA BF16 autocast with float32 parameters and high matmul precision/TF32. CPU/MPS keep ordinary arithmetic. |
 | `fused_optimizer` | `Literal["auto", "off"] = "auto"` | Training only: select fused CUDA Adam/AdamW when the optimizer leaves fused/foreach unset. `"off"` disables automatic selection. Explicit optimizer settings take precedence. |
 | `dataset_prefetch` | `int = 1` | Bounded lookahead for dataset training, validation/test and inference. Accepts 0–8; 0 prepares synchronously. Direct tensor bindings do not use this queue. |
 | `projection_mode` | `Literal["fast", "strict"] = "fast"` | Skip the historical previous-state expression for built-in zero-decay synapses. `"strict"` retains that expression and its IEEE/autograd behavior. |
@@ -575,9 +575,8 @@ eager = Performance(
 )
 ```
 
-This retains the other automatic settings, including CUDA precision and fused
-training optimizers. Use `precision="highest"` independently when full precision
-is required. Compilation/capture does not automatically estimate a run's length
+This retains highest precision and the other automatic settings, including fused
+training optimizers. Use `precision="auto"` to opt into CUDA BF16/TF32. Compilation/capture does not automatically estimate a run's length
 or choose a device. In the full 20-epoch digits L4 run, automatic execution took
 80.51 s including startup versus 30.24 s for the GPU control; warm epoch medians
 were 22.56 ms versus 312.37 ms. The previous CPU call took 3.90 s. These are single
@@ -2471,7 +2470,7 @@ GraphExecutor(
     extension_validation="structural",
     compile_mode="default",
     compile_block_steps="auto",
-    precision="auto",
+    precision="highest",
     cuda_graphs="auto",
     projection_mode="fast",
 )
@@ -2486,7 +2485,7 @@ GraphExecutor(
 | `surrogate` | `Mapping[str, Any]` or `None` | Serialized `FastSigmoid` or custom surrogate configuration. Built-in settings override `surrogate_slope`; registered implementations must be imported before use. |
 | `compile_mode` | `None` or `"default"` | Default `torch.compile` for built-in/custom dynamics, custom graph operations, surrogate derivatives and post-update weight constraints; `None` disables compilation. See [GPU performance controls](/api/sim#inputs-and-execution-settings). |
 
-`compile_block_steps="auto"` selects CUDA 16, MPS 4 and CPU 1; explicit integers from 1 to 64 override it. Forward metrics report `execution_path` with the selected block size and fallback reasons. `precision="auto"` selects supported CUDA BF16 autocast and TF32; `"highest"` opts out. `cuda_graphs="auto"` replays compatible repeated forward-only CUDA calls with bounded caches and independent result tensors. See [GPU performance controls](/api/sim#inputs-and-execution-settings).
+`compile_block_steps="auto"` selects CUDA 16, MPS 4 and CPU 1; explicit integers from 1 to 64 override it. Forward metrics report `execution_path` with the selected block size and fallback reasons. `precision="highest"` is the default and preserves model dtype without automatic CUDA BF16/TF32; `"auto"` opts into those reductions. `cuda_graphs="auto"` replays compatible repeated forward-only CUDA calls with bounded caches and independent result tensors. See [GPU performance controls](/api/sim#inputs-and-execution-settings).
 
 Compiled kernels preserve intermediate dtype casts. Forward metrics record `compiler_precision_policy="snnlab.eager-precision-casts/v1"`; eager execution records `None`. This keeps reduced-dtype rounding consistent with the reference equations without changing model or runtime-state dtype. PyTorch 2.10 and 2.11 reduced-precision CPU execution uses eager tensor graphs because these CPU backends do not preserve the required recurrent gradients; `compiler_fallback` and `execution_path.fallback_reasons` record this limit.
 
